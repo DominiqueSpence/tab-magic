@@ -240,6 +240,24 @@ function freezeWindow(windowId) {
   }
 }
 
+// Gives every non-active tab in windowId a brand-new countdown starting
+// right now. A frozen (unfocused) window's tabs are never evaluated, so
+// whatever their clocks say while away never actually matters -- but
+// without this, picking a window back up would resume from however idle
+// those tabs already were before you left, rather than starting over. Used
+// whenever a window regains focus, and when the extension is first turned
+// on (same idea: tabs that were idle before you pressed Start shouldn't be
+// instantly overdue the moment it's on).
+function resetWindowClocks(windowId) {
+  const now = Date.now();
+  const activeTabId = activeTabByWindow.get(windowId);
+  for (const [tabId, ownerWindowId] of tabWindowId.entries()) {
+    if (ownerWindowId === windowId && tabId !== activeTabId) {
+      lastActiveTime.set(tabId, now);
+    }
+  }
+}
+
 // Max closed-tab records kept. When full, the oldest is dropped.
 const RECENTLY_CLOSED_LIMIT = 100;
 const RECENTLY_CLOSED_KEY = "recentlyClosedTabs";
@@ -360,19 +378,44 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // onRemoved re-check runs. This runs synchronously, so each alarm sees the
 // tab count left by the one before it.
 function canCloseTabNow(tabId) {
-  if (pinnedTabIds.has(tabId)) return false;
-  if (audibleTabIds.has(tabId)) return false;
-  if (isProtectedHostname(tabHostname.get(tabId))) return false;
+  if (pinnedTabIds.has(tabId)) {
+    return false;
+  }
+  if (audibleTabIds.has(tabId)) {
+    return false;
+  }
+  if (isProtectedHostname(tabHostname.get(tabId))) {
+    return false;
+  }
 
   const windowId = tabWindowId.get(tabId);
-  if (windowId === undefined) return false; // already closed
-  if (activeTabByWindow.get(windowId) === tabId) return false;
+  if (windowId === undefined) {
+    return false; // already closed
+  }
+
+  // Only the focused window ever counts down; everything else is supposed
+  // to be frozen. This is normally guaranteed by alarms only ever being
+  // scheduled for the focused window in the first place -- but if
+  // windows.onFocusChanged ever misses firing, focusedWindowId can go
+  // stale, leaving an old alarm pending for a window that isn't really
+  // focused anymore. This is the direct check that stops it from actually
+  // closing anything in that case, instead of relying only on alarms never
+  // existing for a non-focused window.
+  if (windowId !== focusedWindowId) {
+    return false;
+  }
+
+  if (activeTabByWindow.get(windowId) === tabId) {
+    return false;
+  }
 
   let tabCountInWindow = 0;
   for (const ownerWindowId of tabWindowId.values()) {
     if (ownerWindowId === windowId) tabCountInWindow++;
   }
-  if (tabCountInWindow <= minimumTabCount) return false;
+  if (tabCountInWindow <= minimumTabCount) {
+    return false;
+  }
 
   return true;
 }
@@ -499,13 +542,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     if (isEnabled) {
       // Turned ON: reset every tab's clock, so tabs that were idle before you
       // pressed Start get a full fresh countdown.
-      const now = Date.now();
-      const activeTabId = activeTabByWindow.get(focusedWindowId);
-      for (const [tabId, ownerWindowId] of tabWindowId.entries()) {
-        if (ownerWindowId === focusedWindowId && tabId !== activeTabId) {
-          lastActiveTime.set(tabId, now);
-        }
-      }
+      resetWindowClocks(focusedWindowId);
       evaluateWindow(focusedWindowId);
     } else {
       // Turned OFF: cancel every pending alarm right away so nothing closes
@@ -662,6 +699,10 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 
   freezeWindow(focusedWindowId);
   focusedWindowId = windowId;
+  // Picking this window back up starts every idle tab's clock over from
+  // right now -- time spent away never counts against it, regardless of
+  // how idle they already were before you left.
+  resetWindowClocks(focusedWindowId);
   if (isEnabled) {
     evaluateWindow(focusedWindowId);
   }
@@ -680,8 +721,29 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   // so a tab never closes while the toggle reads OFF.
   if (!isEnabled) return;
 
-  const tabId = Number(alarm.name.replace('close-tab-', ''));
-  closeAndRecordTab(tabId);
+  // Self-heals focusedWindowId against live reality before deciding
+  // anything below. windows.onFocusChanged occasionally misses firing,
+  // which would otherwise leave focusedWindowId stuck on a window that
+  // isn't really focused anymore -- starving the real active window of
+  // alarms (nothing closes there) while the stale window keeps closing
+  // tabs on whatever alarms it already had scheduled. Piggybacking on this
+  // listener, rather than a separate timer, since it already fires
+  // regularly whenever anything is actually counting down.
+  chrome.windows.getLastFocused({}, (win) => {
+    if (win && win.focused && win.id !== focusedWindowId) {
+      console.log(
+        `Tab Magic: focus drifted from window ${focusedWindowId} to ${win.id} -- correcting.`
+      );
+      freezeWindow(focusedWindowId);
+      focusedWindowId = win.id;
+      resetWindowClocks(focusedWindowId);
+      evaluateWindow(focusedWindowId);
+      refreshUpcomingArchiveList();
+    }
+
+    const tabId = Number(alarm.name.replace('close-tab-', ''));
+    closeAndRecordTab(tabId);
+  });
 });
 
 // The toolbar icon opens the options page. There's no default_popup in the
