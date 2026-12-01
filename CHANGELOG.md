@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 — 2026-12-01
+
+### Fixed
+- Long URLs and tab titles in Archived Tabs and Protected Tabs no longer stretch the page — they now truncate with a fade at the edge instead.
+- Tabs no longer close in the wrong Chrome window when you're working across multiple windows. Only the window you're actively using counts down, and switching back to a window gives it a fresh countdown instead of resuming a stale one.
+
 ## 0.2.0 — 2026-10-08
 
 ### Fixed
